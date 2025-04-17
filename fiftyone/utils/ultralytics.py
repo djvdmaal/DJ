@@ -404,8 +404,15 @@ class FiftyOneYOLOModel(fout.TorchImageModel):
             else:
                 model = entrypoint_fcn()
 
-        if config.classes is not None:
-            model.set_classes(config.classes)
+        if config.classes:
+            if hasattr(ultralytics, "YOLOE") and isinstance(
+                model, ultralytics.YOLOE
+            ):
+                model.set_classes(
+                    config.classes, model.get_text_pe(config.classes)
+                )
+            else:
+                model.set_classes(config.classes)
 
         if not model.predictor:
             custom = {
