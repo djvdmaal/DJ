@@ -6,34 +6,29 @@ Interface for sample collections.
 |
 """
 
-from collections import defaultdict
-from copy import copy
-from datetime import datetime
 import fnmatch
 import itertools
 import logging
-import numbers
 import os
 import random
 import string
 import timeit
 import warnings
-
-from bson import ObjectId
-from pymongo import InsertOne, UpdateOne, UpdateMany, WriteConcern
+from collections import defaultdict
+from copy import copy
+from datetime import datetime
 
 import eta.core.serial as etas
 import eta.core.utils as etau
-
 import fiftyone.core.aggregations as foa
 import fiftyone.core.annotation as foan
 import fiftyone.core.brain as fob
-import fiftyone.core.expressions as foe
-from fiftyone.core.expressions import ViewField as F
 import fiftyone.core.evaluation as foev
+import fiftyone.core.expressions as foe
 import fiftyone.core.fields as fof
 import fiftyone.core.groups as fog
 import fiftyone.core.labels as fol
+import fiftyone.core.map as focm
 import fiftyone.core.media as fom
 import fiftyone.core.metadata as fomt
 import fiftyone.core.models as fomo
@@ -42,6 +37,9 @@ import fiftyone.core.runs as fors
 import fiftyone.core.sample as fosa
 import fiftyone.core.storage as fost
 import fiftyone.core.utils as fou
+from bson import ObjectId
+from fiftyone.core.expressions import ViewField as F
+from pymongo import InsertOne, UpdateMany, UpdateOne, WriteConcern
 
 fod = fou.lazy_import("fiftyone.core.dataset")
 fos = fou.lazy_import("fiftyone.core.stages")
@@ -3819,6 +3817,9 @@ class SampleCollection(object):
         mask_targets=None,
         method=None,
         progress=None,
+        workers=1,
+        batch_method="id",
+        parallelize_method=None,
         **kwargs,
     ):
         """Evaluates the specified semantic segmentation masks in this
@@ -3875,6 +3876,11 @@ class SampleCollection(object):
             progress (None): whether to render a progress bar (True/False), use
                 the default value ``fiftyone.config.show_progress_bars``
                 (None), or a progress callback function to invoke instead
+            workers (1): the number of processes to use for parallel
+                processing. Set to a value greater than 1 to enable parallel
+                processing
+            batch_method ("id"): the method to use to shard the dataset
+            parallelize_method (None): the parallelize_method to use for multiprocessing
             **kwargs: optional keyword arguments for the constructor of the
                 :class:`fiftyone.utils.eval.segmentation.SegmentationEvaluationConfig`
                 being used
@@ -3890,6 +3896,9 @@ class SampleCollection(object):
             mask_targets=mask_targets,
             method=method,
             progress=progress,
+            workers=workers,
+            batch_method=batch_method,
+            parallelize_method=parallelize_method,
             **kwargs,
         )
 
@@ -3931,6 +3940,97 @@ class SampleCollection(object):
         return foev.EvaluationMethod.list_runs(
             self, type=type, method=method, **kwargs
         )
+
+    def map_samples(
+        self,
+        map_fcn,
+        *_,
+        workers=None,
+        batch_method="id",
+        batch_size=None,
+        progress=None,
+        parallelize_method="process",
+        skip_failures=False,
+        save=False,
+    ):
+        """
+        Applies `map_fcn` to each sample using the specified backend strategy
+        and returns an iterator.
+
+        Args:
+            map_fcn: Function to apply to each sample.
+            workers (None): Number of workers.
+            batch_method: Explicit method for batching samples. Supported
+              methods are 'id' and 'slice'
+            batch_size (None): Number of samples per batch. If None, the batch size
+                is automatically calculated to be the number of samples per worker.
+            progress (None): Whether to show progress bar. If None, uses the
+                default value ``fiftyone.config.show_progress_bars``. If "workers",
+                shows a progress bar for each worker.
+            parallelize_method: Explicit method to use for parallelization.
+              Supported methods are 'process' and 'thread'.
+            skip_failures (False): whether to gracefully continue without
+                raising an error if the update function raises an
+                exception for a sample.
+            save (False): Whether to save any modified samples.
+
+        Returns:
+            A generator yield processed sample results.
+        """
+        mapper = focm.MapperFactory.create(
+            parallelize_method, workers, batch_method, batch_size
+        )
+
+        yield from mapper.map_samples(
+            self,
+            map_fcn,
+            progress=progress,
+            save=save,
+            skip_failures=skip_failures,
+        )
+
+    def update_samples(
+        self,
+        update_fcn,
+        *_,
+        workers=None,
+        batch_method=None,
+        batch_size=None,
+        progress=None,
+        parallelize_method=None,
+        skip_failures=True,
+    ):
+        """
+        Applies `map_fcn` to each sample using the specified backend strategy.
+
+        Args:
+            update_fcn: Function to apply to each sample.
+            workers (None): Number of workers.
+            batch_method: Explicit method for batching samples. Supported
+              methods are 'id' and 'slice'.
+            batch_size (None): Number of samples per batch. If None, the batch size
+                is automatically calculated to be the number of samples per worker.
+            progress (None): Whether to show progress bar. If None, uses the
+                default value ``fiftyone.config.show_progress_bars``. If "workers",
+                shows a progress bar for each worker.
+            parallelize_method: Explicit method to use for parallelization.
+              Supported methods are 'process' and 'thread'.
+            skip_failures (False): whether to gracefully continue without
+                raising an error if the update function raises an
+                exception for a sample.
+        """
+        mapper = focm.MapperFactory.create(
+            parallelize_method, workers, batch_method, batch_size
+        )
+
+        for _ in mapper.map_samples(
+            self,
+            update_fcn,
+            progress=progress,
+            save=True,
+            skip_failures=skip_failures,
+        ):
+            ...
 
     def rename_evaluation(self, eval_key, new_eval_key):
         """Replaces the key for the given evaluation with a new key.
