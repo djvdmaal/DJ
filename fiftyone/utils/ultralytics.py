@@ -18,9 +18,11 @@ from fiftyone.core.models import Model
 import fiftyone.utils.torch as fout
 import fiftyone.core.utils as fou
 import fiftyone.zoo.models as fozm
+import eta.core.utils as etau
 
 ultralytics = fou.lazy_import("ultralytics")
 torch = fou.lazy_import("torch")
+torchvision = fou.lazy_import("torchvision")
 
 
 def convert_ultralytics_model(model):
@@ -364,28 +366,15 @@ def _to_keypoints(result, confidence_thresh=None):
     return fol.Keypoints(keypoints=keypoints)
 
 
-class FiftyOneYOLOModelConfig(Config, fozm.HasZooModel):
-    """Configuration for a :class:`FiftyOneYOLOModel`.
-
-    Args:
-        model (None): an ``ultralytics.YOLO`` model to use
-        model_name (None): the name of an ``ultralytics.YOLO`` model to load
-        model_path (None): the path to an ``ultralytics.YOLO`` model checkpoint
-        classes (None): an optional list of classes to use for zero-shot
-            prediction
-    """
+class FiftyOneYOLOModelConfig(fout.TorchImageModelConfig, fozm.HasZooModel):
+    """Configuration for a :class:`FiftyOneYOLOModel`."""
 
     def __init__(self, d):
-        self.model = self.parse_raw(d, "model", default=None)
-        self.model_name = self.parse_raw(d, "model_name", default=None)
-        self.model_path = self.parse_raw(d, "model_path", default=None)
-        self.classes = self.parse_array(d, "classes", default=None)
-        self.device = self.parse_string(
-            d, "device", default="cuda" if torch.cuda.is_available() else "cpu"
-        )
+        d = self.init(d)
+        super().__init__(d)
 
 
-class FiftyOneYOLOModel(Model):
+class FiftyOneYOLOModel(fout.TorchImageModel):
     """FiftyOne wrapper around an ``ultralytics.YOLO`` model.
 
     Args:
@@ -393,21 +382,27 @@ class FiftyOneYOLOModel(Model):
     """
 
     def __init__(self, config):
-        self.config = config
-        self.model = self._load_model(config)
-        self.device = torch.device(config.device)
-        self.model.to(self.device)
+        super().__init__(config)
+
+    def _download_model(self, config):
+        config.download_model_if_necessary()
 
     def _load_model(self, config):
         if config.model is not None:
             return config.model
-
-        if config.model_path is not None:
-            model = ultralytics.YOLO(config.model_path)
-        elif config.model_name is not None:
-            model = ultralytics.YOLO(config.model_name)
         else:
-            model = ultralytics.YOLO()
+            entrypoint_fcn = config.entrypoint_fcn
+
+            if etau.is_str(entrypoint_fcn):
+                entrypoint_fcn = etau.get_function(entrypoint_fcn)
+
+            kwargs = config.entrypoint_args
+            if kwargs:
+                if config.model_path:
+                    kwargs["model"] = config.model_path
+                model = entrypoint_fcn(**kwargs)
+            else:
+                model = entrypoint_fcn()
 
         if config.classes:
             if hasattr(ultralytics, "YOLOE") and isinstance(
@@ -419,223 +414,140 @@ class FiftyOneYOLOModel(Model):
             else:
                 model.set_classes(config.classes)
 
+        if not model.predictor:
+            custom = {
+                "conf": config.confidence_thresh,
+                "batch": 1,
+                "save": False,
+                "mode": "predict",
+                "rect": True,
+                "verbose": False,
+            }
+            args = {**model.overrides, **custom}
+            model.predictor = model.task_map[model.task]["predictor"](
+                overrides=args,
+                _callbacks=model.callbacks,
+            )
+            model.predictor.imgsz = (
+                config.image_size if config.image_size else (640, 640)
+            )
+            model.predictor.setup_model(model=model.model, verbose=False)
         return model
 
-    @property
-    def media_type(self):
-        return "image"
-
-    @property
-    def ragged_batches(self):
-        return False
-
-    @property
-    def transforms(self):
+    def _parse_classes(self, config):
+        if config.classes is not None:
+            return config.classes
         return None
 
-    @property
-    def preprocess(self):
-        return False
+    def _forward_pass(self, imgs):
+        return self._model.predictor(imgs, stream=False)
 
-    def _format_predictions(self, predictions):
-        raise NotImplementedError(
-            "Subclass must implement _format_predictions()"
-        )
+    def _build_transforms(self, config):
+        if config.ragged_batches is not None:
+            ragged_batches = config.ragged_batches
+        else:
+            ragged_batches = True
 
-    def predict(self, arg):
-        image = Image.fromarray(arg)
-        predictions = self.model(image, verbose=False)
-        return self._format_predictions(predictions[0])
+        transforms = [self.preprocess]
+        transforms = torchvision.transforms.Compose(transforms)
 
+        return transforms, ragged_batches
 
-class FiftyOneYOLODetectionModelConfig(FiftyOneYOLOModelConfig):
-    pass
+    def preprocess(self, im):
+        """Taken from ultralytics.engine.predictor.BasePredictor.preprocess.
 
+        This is required to apply Ultralytics preprocessing as a transform in FiftyOne.
+        """
+        not_tensor = not isinstance(im, torch.Tensor)
+        if not_tensor:
+            im = np.stack(
+                self._model.predictor.pre_transform([np.asarray(im)])
+            )
+            im = im[..., ::-1].transpose((0, 3, 1, 2))
+            im = np.squeeze(im, axis=0)
+            im = np.ascontiguousarray(im)
+            im = torch.from_numpy(im)
 
-class FiftyOneYOLODetectionModel(FiftyOneYOLOModel):
-    """FiftyOne wrapper around an Ultralytics YOLO detection model.
-
-    Args:
-        config: a :class:`FiftyOneYOLODetectionModelConfig`
-    """
-
-    def __init__(self, config):
-        super().__init__(config)
-
-    def _format_predictions(self, predictions):
-        return to_detections(predictions)
-
-    def predict_all(self, args):
-        images = [Image.fromarray(arg) for arg in args]
-        predictions = self.model(images, verbose=False)
-        return self._format_predictions(predictions)
+        im = im.to(self._device)
+        im = im.half() if self._model.predictor.model.fp16 else im.float()
+        if not_tensor:
+            im /= 255
+        return im
 
 
 class FiftyOneRTDETRModelConfig(FiftyOneYOLOModelConfig):
-    """Configuration for a :class:`FiftyOneRTDETRModel`.
+    """Configuration for a :class:`FiftyOneRTDETRModel`."""
 
-    Args:
-        model (None): an ``ultralytics.RTDETR`` model to use
-        model_name (None): the name of an ``ultralytics.RTDETR`` model to load
-        model_path (None): the path to an ``ultralytics.RTDETR`` model checkpoint
-    """
-
-    def __init__(self, d):
-        super().__init__(d)
+    pass
 
 
-class FiftyOneRTDETRModel(Model):
+class FiftyOneRTDETRModel(FiftyOneYOLOModel):
     """FiftyOne wrapper around an ``ultralytics.RTDETR`` model.
 
     Args:
         config: a :class:`FiftyOneRTDETRModelConfig`
     """
 
-    def __init__(self, config):
-        self.config = config
-        self.model = self._load_model(config)
-
-    def _load_model(self, config):
-        if config.model is not None:
-            return config.model
-
-        if config.model_path is not None:
-            model = ultralytics.RTDETR(config.model_path)
-        elif config.model_name is not None:
-            model = ultralytics.RTDETR(config.model_name)
-        else:
-            model = ultralytics.RTDETR()
-
-        return model
-
-    @property
-    def media_type(self):
-        return "image"
-
-    @property
-    def ragged_batches(self):
-        return False
-
-    @property
-    def transforms(self):
-        return None
-
-    @property
-    def preprocess(self):
-        return False
-
-    def _format_predictions(self, predictions):
-        return to_detections(predictions)
-
-    def predict(self, arg):
-        image = Image.fromarray(arg)
-        predictions = self.model(image, verbose=False)
-        return self._format_predictions(predictions[0])
-
-
-class FiftyOneYOLOOBBModelConfig(FiftyOneYOLOModelConfig):
     pass
-
-
-class FiftyOneYOLOOBBModel(FiftyOneYOLOModel):
-    """FiftyOne wrapper around an Ultralytics YOLO OBB detection model.
-
-    Args:
-        config: a :class:`FiftyOneYOLOConfig`
-    """
-
-    def _format_predictions(self, predictions):
-        return obb_to_polylines(predictions)
-
-    def predict_all(self, args):
-        images = [Image.fromarray(arg) for arg in args]
-        predictions = self.model(images, verbose=False)
-        return self._format_predictions(predictions)
-
-
-class FiftyOneYOLOSegmentationModelConfig(FiftyOneYOLOModelConfig):
-    pass
-
-
-class FiftyOneYOLOSegmentationModel(FiftyOneYOLOModel):
-    """FiftyOne wrapper around an Ultralytics YOLO segmentation model.
-
-    Args:
-        config: a :class:`FiftyOneYOLOSegmentationModelConfig`
-    """
-
-    @property
-    def ragged_batches(self):
-        # These models don't yet support batching due to padding issues
-        return True
-
-    def _format_predictions(self, predictions):
-        return to_instances(predictions)
-
-
-class FiftyOneYOLOPoseModelConfig(FiftyOneYOLOModelConfig):
-    pass
-
-
-class FiftyOneYOLOPoseModel(FiftyOneYOLOModel):
-    """FiftyOne wrapper around an Ultralytics YOLO pose model.
-
-    Args:
-        config: a :class:`FiftyOneYOLOPoseModelConfig`
-    """
-
-    def _format_predictions(self, predictions):
-        return to_keypoints(predictions)
-
-    def predict_all(self, args):
-        images = [Image.fromarray(arg) for arg in args]
-        predictions = self.model(images, verbose=False)
-        return self._format_predictions(predictions)
-
-
-class FiftyOneYOLOClassificationModelConfig(FiftyOneYOLOModelConfig):
-    pass
-
-
-class FiftyOneYOLOClassificationModel(FiftyOneYOLOModel):
-    """FiftyOne wrapper around an Ultralytics YOLO classification model.
-
-    Args:
-        config: a :class:`FiftyOneYOLOClassificationModelConfig`
-    """
-
-    def _format_predictions(self, predictions):
-        logits = predictions.cpu().numpy().probs.data
-        confidence = logits.max()
-        label = self.model.names[logits.argmax()]
-        return fol.Classification(
-            label=label, logits=logits, confidence=confidence
-        )
 
 
 def _convert_yolo_classification_model(model):
-    config = FiftyOneYOLOClassificationModelConfig({"model": model})
-    return FiftyOneYOLOClassificationModel(config)
+    config = FiftyOneYOLOModelConfig(
+        {
+            "model": model,
+            "output_processor_cls": UltralyticsClassificationOutputProcessor,
+            "model_path": model.model_name,
+            "image_size": [640, 640],
+        }
+    )
+    return FiftyOneYOLOModel(config)
 
 
 def _convert_yolo_detection_model(model):
-    config = FiftyOneYOLODetectionModelConfig({"model": model})
-    return FiftyOneYOLODetectionModel(config)
+    config = FiftyOneYOLOModelConfig(
+        {
+            "model": model,
+            "output_processor_cls": UltralyticsDetectionOutputProcessor,
+            "model_path": model.model_name,
+            "image_size": [640, 640],
+        }
+    )
+    return FiftyOneYOLOModel(config)
 
 
 def _convert_yolo_obb_model(model):
-    config = FiftyOneYOLOOBBModelConfig({"model": model})
-    return FiftyOneYOLOOBBModel(config)
+    config = FiftyOneYOLOModelConfig(
+        {
+            "model": model,
+            "output_processor_cls": UltralyticsOBBOutputProcessor,
+            "model_path": model.model_name,
+            "image_size": [640, 640],
+        }
+    )
+    return FiftyOneYOLOModel(config)
 
 
 def _convert_yolo_segmentation_model(model):
-    config = FiftyOneYOLOSegmentationModelConfig({"model": model})
-    return FiftyOneYOLOSegmentationModel(config)
+    config = FiftyOneYOLOModelConfig(
+        {
+            "model": model,
+            "output_processor_cls": UltralyticsSegmentationOutputProcessor,
+            "model_path": model.model_name,
+            "image_size": [640, 640],
+        }
+    )
+    return FiftyOneYOLOModel(config)
 
 
 def _convert_yolo_pose_model(model):
-    config = FiftyOneYOLOPoseModelConfig({"model": model})
-    return FiftyOneYOLOPoseModel(config)
+    config = FiftyOneYOLOModelConfig(
+        {
+            "model": model,
+            "output_processor_cls": UltralyticsPoseOutputProcessor,
+            "model_path": model.model_name,
+        }
+    )
+    return FiftyOneYOLOModel(config)
 
 
 class UltralyticsOutputProcessor(fout.OutputProcessor):
@@ -667,3 +579,43 @@ class UltralyticsOutputProcessor(fout.OutputProcessor):
                 for row in df.itertuples()
             ]
         )
+
+
+class UltralyticsClassificationOutputProcessor(fout.OutputProcessor):
+    """Converts Ultralytics Classification model outputs to FiftyOne format."""
+
+    def __call__(self, result, frame_size, confidence_thresh=None):
+        logits = result.cpu().numpy().probs.data
+        confidence = logits.max()
+        label = result.names[logits.argmax()]
+        return fol.Classification(
+            label=label, logits=logits, confidence=confidence
+        )
+
+
+class UltralyticsDetectionOutputProcessor(fout.OutputProcessor):
+    """Converts Ultralytics Detection model outputs to FiftyOne format."""
+
+    def __call__(self, result, frame_size, confidence_thresh=None):
+        return to_detections(result)
+
+
+class UltralyticsSegmentationOutputProcessor(fout.OutputProcessor):
+    """Converts Ultralytics Segmentation model outputs to FiftyOne format."""
+
+    def __call__(self, result, frame_size, confidence_thresh=None):
+        return to_instances(result)
+
+
+class UltralyticsPoseOutputProcessor(fout.OutputProcessor):
+    """Converts Ultralytics Segmentation model outputs to FiftyOne format."""
+
+    def __call__(self, result, frame_size, confidence_thresh=None):
+        return to_keypoints(result)
+
+
+class UltralyticsOBBOutputProcessor(fout.OutputProcessor):
+    """Converts Ultralytics Segmentation model outputs to FiftyOne format."""
+
+    def __call__(self, result, frame_size, confidence_thresh=None):
+        return obb_to_polylines(result)
