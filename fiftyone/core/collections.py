@@ -10244,7 +10244,7 @@ class SampleCollection(object):
         """
         raise NotImplementedError("Subclass must implement _add_view_stage()")
 
-    def aggregate(self, aggregations):
+    def aggregate(self, aggregations, _mongo=False):
         """Aggregates one or more
         :class:`fiftyone.core.aggregations.Aggregation` instances.
 
@@ -10296,6 +10296,9 @@ class SampleCollection(object):
         for idx, pipeline in facet_pipelines.items():
             idx_map[idx] = len(pipelines)
             pipelines.append(pipeline)
+
+        if _mongo:
+            return pipelines[0] if scalar_result else pipelines
 
         # Run all aggregations
         _results = foo.aggregate(self._dataset._sample_collection, pipelines)
@@ -10407,6 +10410,9 @@ class SampleCollection(object):
             if _group_slices:
                 group_slices.update(_group_slices)
 
+            # Optimization: some aggregations are allowed to change field name
+            big_field = getattr(aggregation, "_big_field", big_field)
+
             try:
                 assert len(_pipeline) == 1
                 project[big_field] = _pipeline[0]["$project"][big_field]
@@ -10415,6 +10421,9 @@ class SampleCollection(object):
                     "Batchable aggregations must have pipelines with a single "
                     "$project stage; found %s" % _pipeline
                 )
+
+        if "_id" not in project:
+            project["_id"] = False
 
         return self._pipeline(
             pipeline=[{"$project": project}],
