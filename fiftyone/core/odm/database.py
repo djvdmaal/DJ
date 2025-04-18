@@ -348,6 +348,14 @@ def aggregate(collection, pipelines):
     if not is_list:
         pipelines = [pipelines]
 
+    pipelines = list(pipelines)
+
+    from bson import json_util
+
+    for pipeline in pipelines:
+        print("\nPIPELINE\n")
+        print(json_util.dumps(pipeline))
+
     num_pipelines = len(pipelines)
     if isinstance(collection, mtr.AsyncIOMotorCollection):
         if num_pipelines == 1 and not is_list:
