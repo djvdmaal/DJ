@@ -2298,7 +2298,7 @@ class SampleCollection(object):
             _, id_path = self._get_label_field_path(in_field, "id")
             del_ids = self.values(id_path, unwind=True)
 
-        dataset = self._dataset
+        dataset = self._root_dataset
         dataset.merge_samples(
             self,
             key_field="id",
