@@ -41,7 +41,7 @@ jobs:
           git pull origin ${{ inputs.branch }} --no-rebase
           git pull oss ${{ inputs.branch }} --no-rebase
       - name: Create Pull Request
-        uses: peter-evans/create-pull-request@v6
+        uses: peter-evans/create-pull-request@v7
         with:
           author: voxel51-bot <bot@voxel51.com>
           base: ${{ inputs.base }}
